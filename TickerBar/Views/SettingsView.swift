@@ -19,6 +19,8 @@ struct SettingsView: View {
                 Text("Refresh interval")
                 Spacer()
                 Picker("", selection: $service.refreshInterval) {
+                    Text("10s").tag(10.0)
+                    Text("15s").tag(15.0)
                     Text("30s").tag(30.0)
                     Text("1 min").tag(60.0)
                     Text("5 min").tag(300.0)

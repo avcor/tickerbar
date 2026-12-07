@@ -32,6 +32,10 @@ Yahoo Finance only carries COMEX gold futures (`GC=F`), which usually trade $20â
 - **Adding it:** search for `gold`, `xau` or `XAUUSD` in the watchlist search; **Gold Spot (XAU/USD)** appears first.
 - **Clicking it:** opens the [OANDA XAUUSD chart on TradingView](https://www.tradingview.com/symbols/XAUUSD/?exchange=OANDA) instead of Yahoo Finance.
 
+### Faster refresh options
+
+**Settings â†’ Refresh interval** adds **10s** and **15s** options, alongside 30s, 1 min, 5 min and 15 min. Each refresh calls Yahoo Finance for every symbol in the watchlist, so the fastest options suit short watchlists. Yahoo may start refusing requests from very frequent polling.
+
 ### Automatic refresh fix
 
 In v1.5.2, quotes could stop refreshing on their own and only update when the watchlist was opened. The app could end up with two copies of its quote service: the refresh timer ran on one, and the menu bar showed the other. The timer's copy was discarded after its first fetch. Both now use one shared instance (`StockService.shared`), so the menu bar refreshes at the interval set in Settings.
