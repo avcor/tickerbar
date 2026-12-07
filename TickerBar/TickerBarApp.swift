@@ -4,7 +4,7 @@ import UserNotifications
 @main
 struct TickerBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @State private var stockService = StockService()
+    @State private var stockService = StockService.shared
     @StateObject private var updateChecker = UpdateChecker()
 
     var body: some Scene {
@@ -17,8 +17,8 @@ struct TickerBarApp: App {
     }
 
     init() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [stockService] in
-            stockService.startTimers()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            StockService.shared.startTimers()
         }
     }
 }

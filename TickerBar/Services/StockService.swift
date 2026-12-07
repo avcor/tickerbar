@@ -6,6 +6,12 @@ import SwiftUI
 @MainActor
 @Observable
 final class StockService {
+    /// The one instance the app runs on. SwiftUI may evaluate the App's
+    /// `@State` initializer more than once and keep a different instance than
+    /// the one `init()` captured, which left the refresh timer on an orphan that
+    /// was deallocated after its first fetch (only the popover ever refreshed).
+    static let shared = StockService()
+
     // MARK: - Published State
     var stocks: [StockItem] = []
     var currentDisplayIndex: Int = 0
@@ -344,8 +350,10 @@ final class StockService {
             return false
         }
 
-        let symbols = watchlist
-        let enriched: [StockItem]
+        // XAUUSD is priced from Swissquote spot, not Yahoo (see SpotGoldClient).
+        let symbols = watchlist.filter { !SpotGoldClient.handles($0) }
+        let spotGold = await fetchSpotGoldIfWatched()
+        var enriched: [StockItem]
 
         // Fast path: one batched v7 quote + one batched v8 spark call instead of
         // N per-symbol chart requests. Used ONLY when it fully covers the
@@ -388,7 +396,7 @@ final class StockService {
             // Genuine total failure (after the retry). Keep the last good data so the
             // menu bar doesn't blank out, surface a soft message, and invalidate auth
             // so the next cycle re-authenticates. Deliberately leave lastUpdated alone.
-            if result.items.isEmpty && !symbols.isEmpty {
+            if result.items.isEmpty && !symbols.isEmpty && spotGold == nil {
                 errorMessage = "Couldn't refresh — showing last update"
                 api.invalidateAuth()
                 isLoading = false
@@ -418,6 +426,7 @@ final class StockService {
             }
             enriched = perSymbol
         }
+        if let spotGold { enriched.append(spotGold) }
 
         // Fetch exchange rates for portfolio currency conversion
         if let crumbValue = api.currentCrumb, !holdings.isEmpty {
@@ -455,6 +464,25 @@ final class StockService {
         return true
     }
 
+    /// Live spot gold from Swissquote, with GC=F futures from Yahoo for the
+    /// chart shape and previous close. nil when XAUUSD isn't watched or the
+    /// spot feed failed (the merge then keeps the last good value).
+    private func fetchSpotGoldIfWatched() async -> StockItem? {
+        guard watchlist.contains(where: SpotGoldClient.handles) else { return nil }
+        let crumb = api.currentCrumb
+        async let spot = SpotGoldClient.fetchSpot()
+        async let futuresOutcome = YahooFinanceClient.fetchQuote(
+            for: SpotGoldClient.futuresSymbol, crumb: crumb)
+        guard let spotQuote = await spot else { return nil }
+        var futures: StockItem?
+        if case .success(let item) = await futuresOutcome { futures = item }
+        return SpotGoldClient.makeItem(
+            spot: spotQuote,
+            futures: futures,
+            previous: stocks.first { SpotGoldClient.handles($0.symbol) }
+        )
+    }
+
     /// Merge freshly-fetched quotes with the previous snapshot, preserving
     /// watchlist order and falling back to the last-good item for any symbol
     /// missing from `fresh`. Pure function — easy to unit test.
@@ -487,6 +515,9 @@ final class StockService {
 
     /// Validate a ticker by attempting to fetch its quote. Returns nil on success, or an error message.
     func validateSymbol(_ symbol: String) async -> String? {
+        if SpotGoldClient.handles(symbol) {
+            return await SpotGoldClient.fetchSpot() == nil ? "Couldn't reach the spot gold feed right now" : nil
+        }
         do {
             try await api.ensureAuth()
         } catch {
@@ -737,9 +768,15 @@ final class StockService {
     func searchSymbols(_ query: String) async -> [SymbolSearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return [] }
-        return await api.searchRaw(trimmed).map {
+        var results = await api.searchRaw(trimmed).map {
             SymbolSearchResult(symbol: $0.symbol, name: $0.name, exchange: $0.exchange)
         }
+        if SpotGoldClient.matchesSearch(trimmed) {
+            results.insert(SymbolSearchResult(symbol: SpotGoldClient.symbol,
+                                              name: SpotGoldClient.displayName,
+                                              exchange: "Spot"), at: 0)
+        }
+        return results
     }
 
     // MARK: - Timer Management
@@ -1283,5 +1320,105 @@ final class YahooFinanceClient {
         } catch {
             return []
         }
+    }
+}
+
+// MARK: - SpotGoldClient
+//
+// Spot gold (XAUUSD), priced the way forex/CFD brokers quote it. Yahoo only
+// carries COMEX futures (GC=F), which trade roughly $20–30 above spot because
+// of carry, so the live price comes from Swissquote's public spot feed. GC=F
+// still supplies the intraday chart shape and the previous close, shifted by
+// the live spot–futures basis so they line up with the spot price.
+enum SpotGoldClient {
+    static let symbol = "XAUUSD"
+    static let futuresSymbol = "GC=F"
+    static let displayName = "Gold Spot (XAU/USD)"
+
+    static func handles(_ symbol: String) -> Bool { symbol == Self.symbol }
+
+    /// True when a search query looks like it is asking for gold.
+    static func matchesSearch(_ query: String) -> Bool {
+        let q = query.uppercased().trimmingCharacters(in: .whitespaces)
+        guard q.count >= 2 else { return false }
+        return symbol.hasPrefix(q) || "GOLD".hasPrefix(q) || q.hasPrefix("XAU") || q.contains("GOLD")
+    }
+
+    private static let feedURL = URL(string: "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD")!
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        return URLSession(configuration: config)
+    }()
+
+    /// Quotes older than this are treated as a closed market (weekends, daily break).
+    static let staleAfter: TimeInterval = 10 * 60
+
+    struct SpotQuote: Equatable, Sendable {
+        let bid: Double
+        let ask: Double
+        let timestamp: Date
+    }
+
+    /// Parse Swissquote's bboquotes response: an array of platforms, each with
+    /// several spread profiles. Takes the most recent platform and, within it,
+    /// the tightest spread (closest to the interbank price).
+    nonisolated static func parseSwissquote(data: Data) -> SpotQuote? {
+        guard let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+        var best: SpotQuote?
+        for entry in entries {
+            guard let ts = entry["ts"] as? Double,
+                  let profiles = entry["spreadProfilePrices"] as? [[String: Any]] else { continue }
+            let quotes: [(bid: Double, ask: Double)] = profiles.compactMap { p in
+                guard let bid = p["bid"] as? Double, let ask = p["ask"] as? Double,
+                      bid > 0, ask >= bid else { return nil }
+                return (bid, ask)
+            }
+            guard let tightest = quotes.min(by: { ($0.ask - $0.bid) < ($1.ask - $1.bid) }) else { continue }
+            let quote = SpotQuote(bid: tightest.bid, ask: tightest.ask,
+                                  timestamp: Date(timeIntervalSince1970: ts / 1000))
+            if best == nil || quote.timestamp > best!.timestamp { best = quote }
+        }
+        return best
+    }
+
+    nonisolated static func fetchSpot() async -> SpotQuote? {
+        guard let (data, response) = try? await session.data(from: feedURL),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return parseSwissquote(data: data)
+    }
+
+    /// Build the XAUUSD row. Shows the bid, which is what MetaTrader-style
+    /// broker terminals (e.g. XM) plot on their charts.
+    nonisolated static func makeItem(spot: SpotQuote, futures: StockItem?, previous: StockItem?, now: Date = Date()) -> StockItem {
+        let price = spot.bid
+        let previousClose: Double
+        var intraday: [Double]
+
+        if let futures, futures.price > 0, futures.previousClose > 0 {
+            let basis = price - futures.price
+            previousClose = futures.previousClose + basis
+            intraday = futures.intradayPrices.map { $0 + basis }
+        } else {
+            // No futures context: keep yesterday's reference and extend our own series.
+            previousClose = previous?.previousClose ?? price
+            intraday = Array((previous?.intradayPrices ?? []).suffix(287))
+        }
+        intraday.append(price)
+
+        var item = StockItem(
+            symbol: symbol,
+            name: displayName,
+            price: price,
+            previousClose: previousClose,
+            exchangeTimezoneName: "America/New_York",
+            currency: "USD",
+            intradayPrices: intraday,
+            dayHigh: intraday.max(),
+            dayLow: intraday.min()
+        )
+        item.marketState = now.timeIntervalSince(spot.timestamp) < staleAfter ? "REGULAR" : "CLOSED"
+        return item
     }
 }

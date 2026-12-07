@@ -784,3 +784,56 @@ final class StockServiceTests: XCTestCase {
         XCTAssertEqual(alert.targetPrice, 100)
     }
 }
+
+final class SpotGoldClientTests: XCTestCase {
+    private let feed = """
+    [{"topo":{"platform":"A"},"spreadProfilePrices":[
+        {"spreadProfile":"standard","bid":3649.79,"ask":3650.48},
+        {"spreadProfile":"elite","bid":3649.88,"ask":3650.39}],"ts":1796115552000},
+     {"topo":{"platform":"B"},"spreadProfilePrices":[
+        {"spreadProfile":"standard","bid":3640.00,"ask":3641.00}],"ts":1796115000000}]
+    """.data(using: .utf8)!
+
+    func testParsePicksNewestPlatformAndTightestSpread() throws {
+        let quote = try XCTUnwrap(SpotGoldClient.parseSwissquote(data: feed))
+        XCTAssertEqual(quote.bid, 3649.88)
+        XCTAssertEqual(quote.ask, 3650.39)
+        XCTAssertEqual(quote.timestamp.timeIntervalSince1970, 1796115552, accuracy: 0.001)
+    }
+
+    func testParseRejectsGarbage() {
+        XCTAssertNil(SpotGoldClient.parseSwissquote(data: Data("{}".utf8)))
+        XCTAssertNil(SpotGoldClient.parseSwissquote(data: Data("[]".utf8)))
+    }
+
+    func testMakeItemShiftsFuturesByBasis() {
+        let spot = SpotGoldClient.SpotQuote(bid: 3650, ask: 3650.5, timestamp: Date())
+        let futures = StockItem(symbol: "GC=F", name: "Gold", price: 3676, previousClose: 3666,
+                                intradayPrices: [3666, 3680, 3676])
+        let item = SpotGoldClient.makeItem(spot: spot, futures: futures, previous: nil)
+        XCTAssertEqual(item.symbol, "XAUUSD")
+        XCTAssertEqual(item.price, 3650)
+        XCTAssertEqual(item.previousClose, 3640)          // 3666 - 26 basis
+        XCTAssertEqual(item.intradayPrices, [3640, 3654, 3650, 3650])
+        XCTAssertEqual(item.dayHigh, 3654)
+        XCTAssertEqual(item.marketState, "REGULAR")
+    }
+
+    func testMakeItemWithoutFuturesKeepsPreviousReference() {
+        let spot = SpotGoldClient.SpotQuote(bid: 3650, ask: 3650.5, timestamp: Date(timeIntervalSinceNow: -3600))
+        let previous = StockItem(symbol: "XAUUSD", name: "x", price: 3645, previousClose: 3630,
+                                 intradayPrices: [3630, 3645])
+        let item = SpotGoldClient.makeItem(spot: spot, futures: nil, previous: previous)
+        XCTAssertEqual(item.previousClose, 3630)
+        XCTAssertEqual(item.intradayPrices, [3630, 3645, 3650])
+        XCTAssertEqual(item.marketState, "CLOSED")       // quote older than 10 min
+    }
+
+    func testSearchMatching() {
+        XCTAssertTrue(SpotGoldClient.matchesSearch("xau"))
+        XCTAssertTrue(SpotGoldClient.matchesSearch("gold"))
+        XCTAssertTrue(SpotGoldClient.matchesSearch("XAUUSD"))
+        XCTAssertFalse(SpotGoldClient.matchesSearch("AAPL"))
+        XCTAssertFalse(SpotGoldClient.matchesSearch("x"))
+    }
+}

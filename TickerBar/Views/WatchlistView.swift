@@ -547,7 +547,10 @@ struct WatchlistView: View {
     }
 
     private func openYahooFinance(symbol: String) {
-        guard let url = URL(string: "https://finance.yahoo.com/quote/\(symbol)") else { return }
+        let link = SpotGoldClient.handles(symbol)
+            ? "https://www.tradingview.com/symbols/XAUUSD/?exchange=OANDA"
+            : "https://finance.yahoo.com/quote/\(symbol)"
+        guard let url = URL(string: link) else { return }
         NSWorkspace.shared.open(url)
     }
 }
